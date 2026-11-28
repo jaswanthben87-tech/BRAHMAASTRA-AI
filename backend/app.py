@@ -27,6 +27,21 @@ ALLOWED_ORIGINS = [
     "file://",
     "null",
 ]
+for env_host in (
+    os.getenv("VERCEL_URL", "").strip(),
+    os.getenv("VERCEL_BRANCH_URL", "").strip(),
+    os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip(),
+):
+    if env_host:
+        origin = env_host if env_host.startswith(("http://", "https://")) else f"https://{env_host}"
+        if origin not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(origin)
+
+for extra_origin in os.getenv("BRAHMAASTRA_ALLOWED_ORIGINS", "").split(","):
+    cleaned = extra_origin.strip().rstrip("/")
+    if cleaned and cleaned not in ALLOWED_ORIGINS:
+        ALLOWED_ORIGINS.append(cleaned)
+
 CORS(
     app,
     resources={
@@ -110,7 +125,7 @@ def ask_gemini(contents, system_instruction=None):
     last_error = None
     for model_name in build_model_chain():
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-        response = requests.post(url, json=payload, timeout=60)
+        response = requests.post(url, json=payload, timeout=25)
         if response.ok:
             data = response.json()
             candidates = data.get("candidates") or []

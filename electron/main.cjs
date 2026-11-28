@@ -228,7 +228,30 @@ function spawnPythonBackend(backendDir, appScript, pythonCandidates, envFilePath
   });
 }
 
+function readBundledApiUrl() {
+  try {
+    const cfgPath = path.resolve(__dirname, '../dist/api-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      return (parsed?.apiUrl || '').trim();
+    }
+  } catch {
+    // Ignore missing or unreadable bundled config.
+  }
+  return '';
+}
+
 async function startBackend() {
+  const remoteApiUrl = (
+    process.env.VITE_API_URL ||
+    process.env.BRAHMAASTRA_API_URL ||
+    (app.isPackaged ? readBundledApiUrl() : '')
+  ).trim();
+  if (remoteApiUrl.startsWith('http://') || remoteApiUrl.startsWith('https://')) {
+    ownsBackendProcess = false;
+    return { ok: true, remote: true };
+  }
+
   if (await checkBackendHealth(800)) {
     ownsBackendProcess = false;
     return { ok: true, external: true };
@@ -437,8 +460,9 @@ ipcMain.handle('screen:capture', async () => {
     if (!thumbnail || thumbnail.isEmpty()) {
       throw new Error('Captured screen image was empty.');
     }
-    // Screen capture is requested only after the user activates the capture control.
-    return thumbnail.toDataURL();
+    // Encode as JPEG(85) to keep payloads compact for both local Flask and Vercel serverless limits.
+    const jpegBuffer = thumbnail.toJPEG(85);
+    return `data:image/jpeg;base64,${jpegBuffer.toString('base64')}`;
   } finally {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setOpacity(1);

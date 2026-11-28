@@ -75,6 +75,19 @@ npm run dist
 
 The NSIS installer will be created in the `release` folder (`resources/backend` is bundled without `.env`). Install Python 3.10+ and the packages in `backend/requirements.txt`, and place your `.env` in `%APPDATA%\brahmaastra-ai\.env` (or `resources\backend\.env`).
 
+## Deploy backend to Vercel (for standalone `.exe` without local Python)
+
+1. Import this repository in **Vercel** (`Framework Preset: Vite`, `Build Command: npm run build`, `Output Directory: dist`).
+2. Add Environment Variables in Vercel Project Settings:
+   - `GEMINI_API_KEY`: your Gemini API key
+   - `GEMINI_MODEL`: `gemini-3-flash-preview`
+3. Deploy to get your Vercel URL (for example `https://brahmaastra-ai.vercel.app`).
+4. Build the Windows installer pointing to that Vercel backend (so users can run the `.exe` without Python):
+   ```powershell
+   $env:VITE_API_URL="https://brahmaastra-ai.vercel.app"
+   npm.cmd run dist
+   ```
+
 ## Privacy and safety
 
 - Screen capture is initiated only when the user clicks **Analyze screen** or **Capture screen**.

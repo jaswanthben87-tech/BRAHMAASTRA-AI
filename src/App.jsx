@@ -19,7 +19,9 @@ import {
 import MessageContent from './MessageContent.jsx';
 import logoUrl from './assets/logo.png';
 
-const API = 'http://127.0.0.1:5000';
+const CONFIGURED_API = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const IS_ELECTRON = typeof window !== 'undefined' && Boolean(window.brahmastra?.bridgeReady);
+const API = CONFIGURED_API || (IS_ELECTRON ? 'http://127.0.0.1:5000' : '');
 const HISTORY_STORAGE_KEY = 'brahmastra.chatHistory.v1';
 const DEFAULT_SCREEN_PROMPT =
   'Analyze what is visible on this screen. If there is a coding problem, question, or error shown, solve or debug it accurately with complete runnable code in a fenced code block and a clear explanation.';
