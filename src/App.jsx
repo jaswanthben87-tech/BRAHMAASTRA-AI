@@ -24,7 +24,7 @@ const IS_ELECTRON = typeof window !== 'undefined' && Boolean(window.brahmastra?.
 const API = CONFIGURED_API || (IS_ELECTRON ? 'http://127.0.0.1:5000' : '');
 const HISTORY_STORAGE_KEY = 'brahmastra.chatHistory.v1';
 const DEFAULT_SCREEN_PROMPT =
-  'Analyze what is visible on this screen. If there is a coding problem, question, or error shown, solve or debug it accurately with complete runnable code in a fenced code block and a clear explanation.';
+  'Analyze what is visible on this screen. If there is a coding problem, question, or error shown, provide the Intermediate (Better) and Optimal approaches with Time/Space complexity and complete runnable code in fenced code blocks.';
 const WELCOME_MESSAGE = {
   role: 'assistant',
   content: 'Hello! I am Brahmastra, your desktop AI copilot. Ask me anything or capture your screen to get started.'

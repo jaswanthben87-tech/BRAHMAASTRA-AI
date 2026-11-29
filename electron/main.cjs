@@ -443,8 +443,12 @@ ipcMain.on('window:minimize', () => mainWindow?.minimize());
 ipcMain.on('window:close', () => mainWindow?.hide());
 ipcMain.handle('screen:capture', async () => {
   const wasVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
-  if (wasVisible) {
-    // Instantly make invisible and hide so the overlay never appears in the captured screen.
+  // When capture exclusion (WDA_EXCLUDEFROMCAPTURE) is active and the window is visible,
+  // Windows already excludes it from desktopCapturer without hiding or blinking the UI.
+  const shouldTemporarilyHide = wasVisible && !hideFromScreenRecording;
+  if (wasVisible && hideFromScreenRecording) {
+    applyCaptureExclusion();
+  } else if (shouldTemporarilyHide) {
     mainWindow.setOpacity(0);
     mainWindow.hide();
     await new Promise((r) => setTimeout(r, 160));
@@ -465,8 +469,12 @@ ipcMain.handle('screen:capture', async () => {
     return `data:image/jpeg;base64,${jpegBuffer.toString('base64')}`;
   } finally {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setOpacity(1);
-      showAndFocusWindow();
+      if (shouldTemporarilyHide) {
+        mainWindow.setOpacity(1);
+        showAndFocusWindow();
+      } else if (!wasVisible) {
+        showAndFocusWindow();
+      }
     }
   }
 });
