@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, desktopCapturer, shell, session, clipboard } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, desktopCapturer, shell, session, clipboard, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -454,9 +454,13 @@ ipcMain.handle('screen:capture', async () => {
     await new Promise((r) => setTimeout(r, 160));
   }
   try {
+    const primary = screen.getPrimaryDisplay();
+    const scale = primary?.scaleFactor || 1;
+    const targetWidth = Math.min(2560, Math.max(1920, Math.round((primary?.size?.width || 1920) * scale)));
+    const targetHeight = Math.min(1440, Math.max(1080, Math.round((primary?.size?.height || 1080) * scale)));
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
-      thumbnailSize: { width: 1920, height: 1080 },
+      thumbnailSize: { width: targetWidth, height: targetHeight },
       fetchWindowIcons: false
     });
     if (!sources.length) throw new Error('No screen source is available.');
@@ -464,8 +468,8 @@ ipcMain.handle('screen:capture', async () => {
     if (!thumbnail || thumbnail.isEmpty()) {
       throw new Error('Captured screen image was empty.');
     }
-    // Encode as JPEG(85) to keep payloads compact for both local Flask and Vercel serverless limits.
-    const jpegBuffer = thumbnail.toJPEG(85);
+    // Encode as JPEG(90) for sharp text readability while staying well below Vercel's 4.5 MB limit.
+    const jpegBuffer = thumbnail.toJPEG(90);
     return `data:image/jpeg;base64,${jpegBuffer.toString('base64')}`;
   } finally {
     if (mainWindow && !mainWindow.isDestroyed()) {

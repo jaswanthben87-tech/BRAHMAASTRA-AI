@@ -1,4 +1,5 @@
 import base64
+import importlib
 import os
 import re
 from io import BytesIO
@@ -112,6 +113,15 @@ SCREEN_SYSTEM_INSTRUCTION = (
     "matching ChatGPT and Gemini quality."
 )
 
+FILE_IMAGE_SYSTEM_INSTRUCTION = (
+    "You are Brahmastra File & Image Analyst, an expert multimodal AI copilot. "
+    "Analyze the attached image(s), PDF(s), and code/text file(s) thoroughly and accurately. "
+    "Cite only content actually present in the supplied files or images, and clearly mark anything unreadable or uncertain. "
+    "If an attachment contains a coding question, problem statement, source code, or error/stack trace, "
+    "skip trivial brute-force code unless asked and provide **Intermediate (Better)** and **Optimal** solutions or fixes "
+    "with Time & Space complexity and complete runnable code inside fenced Markdown code blocks (```language)."
+)
+
 
 def ask_gemini(contents, system_instruction=None):
     if not API_KEY:
@@ -174,19 +184,47 @@ def health():
     return jsonify({"status": "ok", "model": MODEL, "api_key_configured": bool(API_KEY)})
 
 
+def build_history_contents(history, limit=10):
+    contents = []
+    for item in (history or [])[-limit:]:
+        role = "model" if item.get("role") == "assistant" else "user"
+        text = str(item.get("content", ""))[:6000]
+        if text:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    return contents
+
+
+def decode_data_url(data_url, expected_prefix):
+    if not isinstance(data_url, str) or "," not in data_url:
+        raise ValueError("A valid base64 data URL is required.")
+    header, encoded = data_url.split(",", 1)
+    mime_match = re.match(r"data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+);base64", header)
+    if not mime_match:
+        raise ValueError("Unsupported attachment encoding.")
+    mime = mime_match.group(1).lower()
+    if not mime.startswith(expected_prefix):
+        raise ValueError(f"Unsupported MIME type: {mime}")
+    raw_bytes = base64.b64decode(encoded)
+    return mime, base64.b64encode(raw_bytes).decode("ascii"), raw_bytes
+
+
+def extract_ocr_if_available(image_bytes):
+    # OCR is performed locally when Tesseract and pytesseract are installed.
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+        pytesseract = importlib.import_module("pytesseract")
+        return pytesseract.image_to_string(pil_image.open(BytesIO(image_bytes))).strip()
+    except Exception:
+        return ""
+
+
 @app.post("/api/chat")
 def chat():
     data = request.get_json(silent=True) or {}
     message = (data.get("message") or "").strip()
     if not message:
         return jsonify({"error": "Message cannot be empty."}), 400
-    history = data.get("history") or []
-    contents = []
-    for item in history[-10:]:
-        role = "model" if item.get("role") == "assistant" else "user"
-        text = str(item.get("content", ""))[:6000]
-        if text:
-            contents.append({"role": role, "parts": [{"text": text}]})
+    contents = build_history_contents(data.get("history"), limit=10)
     if not contents or contents[-1]["parts"][0]["text"] != message:
         contents.append({"role": "user", "parts": [{"text": message}]})
     try:
@@ -202,30 +240,84 @@ def chat():
 def analyze_screen():
     data = request.get_json(silent=True) or {}
     image_url = data.get("image", "")
-    if not image_url.startswith("data:image/") or "," not in image_url:
+    if not isinstance(image_url, str) or not image_url.startswith("data:image/"):
         return jsonify({"error": "A valid screen image is required."}), 400
     try:
-        header, encoded = image_url.split(",", 1)
-        mime_match = re.match(r"data:(image/[a-zA-Z0-9.+-]+);base64", header)
-        if not mime_match:
-            return jsonify({"error": "Unsupported screen image format."}), 400
-        mime = mime_match.group(1)
-        image_bytes = base64.b64decode(encoded)
-        # OCR is performed locally when Tesseract and pytesseract are installed.
-        extracted_text = ""
-        try:
-            from PIL import Image
-            import pytesseract
-            extracted_text = pytesseract.image_to_string(Image.open(BytesIO(image_bytes))).strip()
-        except Exception:
-            extracted_text = "Local OCR is not installed; use the supplied screen image for visual analysis."
-        prompt = (data.get("prompt") or "Explain the visible screen.") + "\n\nLocally extracted screen text:\n" + extracted_text[:12000]
-        contents = [{"role": "user", "parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": mime, "data": base64.b64encode(image_bytes).decode("ascii")}}
-        ]}]
+        mime, encoded_b64, image_bytes = decode_data_url(image_url, "image/")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        extracted_text = extract_ocr_if_available(image_bytes)
+        ocr_note = extracted_text[:12000] if extracted_text else "Local OCR is not installed; use the supplied screen image for visual analysis."
+        prompt = (data.get("prompt") or "Explain the visible screen.") + "\n\nLocally extracted screen text:\n" + ocr_note
+        contents = build_history_contents(data.get("history"), limit=6)
+        contents.append({
+            "role": "user",
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime, "data": encoded_b64}},
+            ],
+        })
         result = ask_gemini(contents, SCREEN_SYSTEM_INSTRUCTION)
-        return jsonify({"result": result, "ocr_text": extracted_text})
+        return jsonify({"result": result, "ocr_text": ocr_note})
+    except GeminiAPIError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 502
+
+
+@app.post("/api/analyze")
+def analyze_files_and_images():
+    data = request.get_json(silent=True) or {}
+    attachments = data.get("attachments") or []
+    prompt = (data.get("prompt") or "").strip()
+    if not isinstance(attachments, list) or not attachments:
+        return jsonify({"error": "At least one file or image attachment is required."}), 400
+    if len(attachments) > 5:
+        return jsonify({"error": "Please attach at most 5 files or images at once."}), 400
+
+    parts = [{
+        "text": prompt or "Analyze the attached file(s)/image(s) in detail. Summarize key insights, answer any visible questions, and fix or optimize any code."
+    }]
+
+    try:
+        for item in attachments:
+            if not isinstance(item, dict):
+                return jsonify({"error": "Invalid attachment payload."}), 400
+            name = str(item.get("name") or "attachment")[:160]
+            kind = item.get("kind")
+
+            if kind == "image":
+                mime, encoded_b64, raw_bytes = decode_data_url(item.get("dataUrl", ""), "image/")
+                ocr_text = extract_ocr_if_available(raw_bytes)
+                if ocr_text:
+                    parts.append({"text": f"[Image: {name} | OCR text]\n{ocr_text[:8000]}"})
+                else:
+                    parts.append({"text": f"[Image: {name}]"})
+                parts.append({"inline_data": {"mime_type": mime, "data": encoded_b64}})
+            elif kind == "pdf":
+                mime, encoded_b64, _raw = decode_data_url(item.get("dataUrl", ""), "application/pdf")
+                parts.append({"text": f"[PDF Document: {name}]"})
+                parts.append({"inline_data": {"mime_type": mime, "data": encoded_b64}})
+            elif kind == "text":
+                text_body = str(item.get("text") or "")[:120000]
+                if not text_body.strip():
+                    parts.append({"text": f"[File: {name} is empty]"})
+                else:
+                    ext = name.rsplit(".", 1)[-1].lower() if "." in name else "text"
+                    parts.append({"text": f"[File: {name}]\n```{ext}\n{text_body}\n```"})
+            else:
+                return jsonify({"error": f"Unsupported attachment kind: {kind}"}), 400
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    contents = build_history_contents(data.get("history"), limit=8)
+    contents.append({"role": "user", "parts": parts})
+
+    try:
+        result = ask_gemini(contents, FILE_IMAGE_SYSTEM_INSTRUCTION)
+        return jsonify({"result": result})
     except GeminiAPIError as exc:
         return jsonify({"error": str(exc)}), exc.status_code
     except Exception as exc:

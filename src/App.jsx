@@ -14,9 +14,11 @@ import {
   Plus,
   Trash2,
   Eye,
-  EyeOff
+  EyeOff,
+  FileText
 } from 'lucide-react';
 import MessageContent from './MessageContent.jsx';
+import { ACCEPT_FILES, prepareAttachment } from './attachments.js';
 import logoUrl from './assets/logo.png';
 
 const CONFIGURED_API = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
@@ -55,9 +57,12 @@ export default function App() {
   const [micEnabled, setMicEnabled] = useState(false);
   const [listening, setListening] = useState(false);
   const [captureExcluded, setCaptureExcluded] = useState(true);
+  const [attachments, setAttachments] = useState([]);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   const [shortcutHint, setShortcutHint] = useState('Alt + Space · Esc');
 
   const inputRef = useRef(null);
+  const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
   const mediaStreamRef = useRef(null);
   const recognitionRef = useRef(null);
@@ -162,11 +167,17 @@ export default function App() {
     if (!hasConversation) return;
     const firstUser = currentMessages.find((m) => m.role === 'user');
     const title = (firstUser?.content || 'Conversation').slice(0, 48);
+    // Strip binary dataUrl blobs before persisting to localStorage to stay under storage quota.
+    const sanitizedMessages = currentMessages.map((msg) =>
+      msg.attachments
+        ? { ...msg, attachments: msg.attachments.map(({ name, kind }) => ({ name, kind })) }
+        : msg
+    );
     const snapshot = {
       id: activeSessionId,
       title,
       updatedAt: new Date().toISOString(),
-      messages: currentMessages
+      messages: sanitizedMessages
     };
     setHistorySessions((prev) => [snapshot, ...prev.filter((s) => s.id !== activeSessionId)].slice(0, 25));
   }
@@ -176,6 +187,7 @@ export default function App() {
     setActiveSessionId(`session-${Date.now()}`);
     setMessages([WELCOME_MESSAGE]);
     setInput('');
+    setAttachments([]);
     setShowHistory(false);
     setMode('chat');
     setStatus('New conversation');
@@ -300,24 +312,81 @@ export default function App() {
     setStatus(micResult.ok ? 'Listening…' : 'AI listening active');
   }
 
+  async function handleFilesSelected(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const remaining = Math.max(0, 5 - attachments.length);
+    if (!remaining) {
+      setStatus('Max 5 attachments per message');
+      return;
+    }
+
+    const prepared = [];
+    for (const file of files.slice(0, remaining)) {
+      try {
+        prepared.push(await prepareAttachment(file));
+      } catch (err) {
+        setMessages((current) => [...current, { role: 'assistant', content: err.message }]);
+        setStatus('Attachment error');
+        setHealthState('warn');
+      }
+    }
+    if (prepared.length) {
+      setAttachments((prev) => [...prev, ...prepared].slice(0, 5));
+      setShowHistory(false);
+      setStatus(`${prepared.length} attachment(s) ready`);
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }
+
+  function handlePaste(event) {
+    const items = Array.from(event.clipboardData?.items || []);
+    const imageFiles = items
+      .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (imageFiles.length) {
+      event.preventDefault();
+      handleFilesSelected(imageFiles);
+    }
+  }
+
   async function sendMessage(text = input) {
     const prompt = text.trim();
-    if (!prompt || busy) return;
-    const next = [...messages, { role: 'user', content: prompt }];
+    const pendingAttachments = attachments;
+    if ((!prompt && !pendingAttachments.length) || busy) return;
+
+    const displayLabel = prompt || `Analyze ${pendingAttachments.map((a) => a.name).join(', ')}`;
+    const userMsg = {
+      role: 'user',
+      content: displayLabel,
+      ...(pendingAttachments.length ? { attachments: pendingAttachments } : {})
+    };
+    const next = [...messages, userMsg];
     setMessages(next);
     setInput('');
+    setAttachments([]);
     setShowHistory(false);
     setBusy(true);
-    setStatus('Thinking…');
+    setStatus(pendingAttachments.length ? 'Analyzing files…' : 'Thinking…');
+
     try {
-      const response = await fetch(`${API}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: prompt, history: next.slice(-10) })
-      });
+      const historyPayload = messages.slice(-8).map(({ role, content }) => ({ role, content }));
+      const response = pendingAttachments.length
+        ? await fetch(`${API}/api/analyze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, attachments: pendingAttachments, history: historyPayload })
+          })
+        : await fetch(`${API}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: prompt, history: next.slice(-10).map(({ role, content }) => ({ role, content })) })
+          });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'The AI service returned an error.');
-      const updated = [...next, { role: 'assistant', content: data.reply }];
+      const replyText = pendingAttachments.length ? data.result : data.reply;
+      const updated = [...next, { role: 'assistant', content: replyText }];
       setMessages(updated);
       archiveCurrentConversation(updated);
       setStatus('Ready');
@@ -325,7 +394,7 @@ export default function App() {
     } catch (error) {
       const isNetworkError = error instanceof TypeError;
       const content = isNetworkError
-        ? `I couldn't connect to the local backend. ${error.message}\n\nVerify the Python backend is running and your Gemini API key is set in backend/.env.`
+        ? `I couldn't connect to the backend. ${error.message}\n\nVerify your internet connection or local backend server.`
         : error.message;
       setMessages((current) => [...current, { role: 'assistant', content }]);
       setStatus(isNetworkError ? 'Offline' : 'API error');
@@ -422,7 +491,23 @@ export default function App() {
   }
 
   return (
-    <main className="shell">
+    <main
+      className={`shell ${draggingFiles ? 'dragging-files' : ''}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setDraggingFiles(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDraggingFiles(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDraggingFiles(false);
+        if (e.dataTransfer?.files?.length) handleFilesSelected(e.dataTransfer.files);
+      }}
+    >
       <header className="topbar">
         <div className="brand-mark"><img src={logoUrl} alt="Brahmastra AI" className="brand-logo" /></div>
         <div className="brand"><strong>BRAHMASTRA</strong><span>AI DESKTOP COPILOT</span></div>
@@ -529,7 +614,20 @@ export default function App() {
           {messages.map((message, index) => (
             <article className={`message ${message.role}`} key={index}>
               <div className="avatar">{message.role === 'assistant' ? <img src={logoUrl} alt="Brahmastra" className="avatar-logo" /> : 'Y'}</div>
-              <div className="bubble"><MessageContent content={message.content} /></div>
+              <div className="bubble">
+                {Array.isArray(message.attachments) && message.attachments.length > 0 && (
+                  <div className="msg-attachments">
+                    {message.attachments.map((att, aIdx) =>
+                      att.kind === 'image' && att.dataUrl ? (
+                        <img key={aIdx} src={att.dataUrl} alt={att.name} className="msg-attach-thumb" />
+                      ) : (
+                        <span key={aIdx} className="msg-attach-pill"><FileText size={11} /> {att.name}</span>
+                      )
+                    )}
+                  </div>
+                )}
+                <MessageContent content={message.content} />
+              </div>
             </article>
           ))}
           {busy && <div className="thinking"><span></span><span></span><span></span> Brahmastra is thinking</div>}
@@ -549,17 +647,55 @@ export default function App() {
             {micEnabled ? <Mic size={14} /> : <MicOff size={14} />}
             {micEnabled ? 'Mic on' : 'Mic off'} <kbd>Alt+M</kbd>
           </button>
-          <button disabled title="Coming soon"><Paperclip size={14} /> Attach</button>
+          <button
+            type="button"
+            disabled={busy}
+            title="Attach image, PDF, code, or text file (or paste/drop)"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Paperclip size={14} /> Attach
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={ACCEPT_FILES}
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) handleFilesSelected(e.target.files);
+              e.target.value = '';
+            }}
+          />
         </div>
+        {attachments.length > 0 && (
+          <div className="attachment-bar">
+            {attachments.map((att) => (
+              <div className="attachment-chip" key={att.id}>
+                {att.kind === 'image' && att.dataUrl
+                  ? <img src={att.dataUrl} alt={att.name} />
+                  : <FileText size={12} />}
+                <span title={att.name}>{att.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${att.name}`}
+                  onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <form className="composer" onSubmit={(e) => { e.preventDefault(); sendMessage(); }}>
           <input
             ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Message Brahmastra… (Alt + Q)"
+            onPaste={handlePaste}
+            placeholder={attachments.length ? 'Ask about attached file/image (or press Enter)…' : 'Message Brahmastra… (Alt + Q)'}
             disabled={busy}
           />
-          <button type="submit" disabled={busy || !input.trim()} aria-label="Send"><Send size={17} /></button>
+          <button type="submit" disabled={busy || (!input.trim() && !attachments.length)} aria-label="Send"><Send size={17} /></button>
         </form>
         <footer>
           <span><ShieldCheck size={12} /> Your API key stays on your computer</span>
