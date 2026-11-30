@@ -117,17 +117,35 @@ def ask_gemini(contents, system_instruction=None):
     if not API_KEY:
         raise GeminiAPIError("GEMINI_API_KEY is missing. Add it to backend/.env.", status_code=502)
 
-    payload = {
-        "contents": contents,
-        "generationConfig": {"temperature": 0.25, "maxOutputTokens": 8192},
-    }
-    if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    default_timeout = "28" if os.getenv("VERCEL") else "50"
+    request_timeout = int(os.getenv("GEMINI_TIMEOUT_SECONDS", default_timeout))
 
     last_error = None
     for model_name in build_model_chain():
+        generation_config = {"temperature": 0.25, "maxOutputTokens": 8192}
+        if model_name.startswith("gemini-3-flash"):
+            generation_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+        payload = {
+            "contents": contents,
+            "generationConfig": generation_config,
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-        response = requests.post(url, json=payload, timeout=25)
+        try:
+            response = requests.post(url, json=payload, timeout=request_timeout)
+        except requests.exceptions.Timeout:
+            last_error = GeminiAPIError(
+                f"Gemini request timed out after {request_timeout}s ({model_name}).",
+                status_code=504,
+            )
+            continue
+        except requests.exceptions.RequestException as exc:
+            last_error = GeminiAPIError(f"Network error calling Gemini ({model_name}): {exc}", status_code=502)
+            continue
+
         if response.ok:
             data = response.json()
             candidates = data.get("candidates") or []
